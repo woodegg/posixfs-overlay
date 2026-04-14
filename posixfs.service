@@ -1,0 +1,29 @@
+[Unit]
+Description=posixfs — OneDrive POSIX filesystem (all sandboxes)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/posixfs --config /etc/posixfs/config.yaml
+# After posixfs mounts are up, reconnect LXC disk devices so running containers
+# get the live FUSE mount instead of a stale reference from the previous instance.
+ExecStartPost=/usr/local/bin/posixfs-reconnect
+# ExecReload sends SIGHUP — posixfs performs a diff-based reload.
+# Only changed/new/removed mounts are affected; running mounts are undisturbed.
+ExecReload=/bin/kill -HUP $MAINPID
+# Give up to 10 minutes for rclone VFS cache to flush on shutdown.
+# Overlay unmount has a 10s timeout (lazy-unmounts if blocked), so the
+# remaining ~9:50 is available for rclone write-back flush per mount.
+TimeoutStopSec=600
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=posixfs
+
+[Install]
+WantedBy=multi-user.target

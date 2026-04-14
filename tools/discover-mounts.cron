@@ -1,0 +1,6 @@
+# Discover OneDrive shared folders and update posixfs config.yaml every 5 minutes.
+# Skips write if no changes detected. Sends SIGHUP to posixfs on update.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
+
+*/5 * * * * root /opt/posixfs/tools/discover-mounts.sh >> /var/log/posixfs-discover.log 2>&1

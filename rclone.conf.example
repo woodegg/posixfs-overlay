@@ -1,0 +1,22 @@
+# /etc/rclone/rclone.conf — shared rclone config for posixfs
+#
+# One [onedrive] remote, shared by all posixfs mount processes.
+# Each process targets a different drive via --onedrive-drive-id at launch time.
+# rclone auto-refreshes the access_token using the refresh_token; posixfs watches
+# this file's mtime and re-reads the access_token when it changes.
+#
+# The drive_id here is intentionally invalid — it acts as a safety default:
+# if --onedrive-drive-id is somehow not passed, the mount fails immediately
+# rather than accidentally exposing the wrong data.
+#
+# Initial setup:
+#   rclone config  (interactive — choose onedrive, authenticate, name it "onedrive")
+#   rclone backend drives onedrive:  (list drives accessible to this account)
+
+[onedrive]
+type = onedrive
+client_id = <app_client_id>
+client_secret = <app_client_secret>
+token = {"access_token":"<initial_token>","token_type":"Bearer","refresh_token":"<refresh_token>","expiry":"<expiry>"}
+drive_type = personal
+drive_id = 00000000-0000-0000-0000-000000000000
