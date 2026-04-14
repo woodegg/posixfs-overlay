@@ -1,61 +1,194 @@
 # posixfs
 
-A FUSE overlay that adds POSIX metadata (permissions, ownership, symlinks) to rclone-mounted OneDrive drives.
+`posixfs` is a FUSE overlay that adds POSIX-style metadata to `rclone`-mounted OneDrive storage.
 
-All file I/O passes through to the backing rclone mount at full speed. Only metadata operations (chmod, chown, symlink) are intercepted and stored in OneDrive file descriptions via the MS Graph API.
+It is designed for environments where OneDrive is the durable backing store, but Linux users or containers still need stable ownership, permission bits, symlink semantics, and predictable directory behavior. File data continues to flow through `rclone`; `posixfs` only intercepts metadata operations and persists them through the Microsoft Graph API.
+
+## Why this exists
+
+OneDrive and `rclone` are good at moving file content, but they do not behave like a native POSIX filesystem for:
+
+- `chmod` / `chown`
+- symbolic links
+- consistent owner mapping into unprivileged containers
+- fast metadata-heavy directory scans after warmup
+
+`posixfs` fills that gap by layering a metadata-aware FUSE filesystem on top of an `rclone` backing mount.
+
+## Key features
+
+- Single daemon managing many OneDrive mounts
+- Full-speed passthrough for file reads and writes
+- POSIX metadata stored in OneDrive item descriptions
+- Async batched metadata writes through Microsoft Graph `$batch`
+- Async batched file deletes for low-latency `rm`
+- Delta-cache warmup for fast `stat`, `ls`, and `readdir`
+- Diff-based hot reload on `SIGHUP`
+- Optional fixed ownership projection for LXC-style container mounts
+- Automatic reconnect helper for LXC disk devices after daemon restart
 
 ## Architecture
 
-```
-Sandboxes (LXC)
-    │  (LXC disk device: source=/mnt/cloud/sandboxNN path=/mnt/MyDrive)
+```text
+Sandboxes / hosts
+    │
+    │  user-visible mountpoints
     ▼
-posixfs FUSE overlay (/mnt/cloud/sandbox01..10)   ← user-facing
-    │                        │
-    │  (file I/O)            │  (chmod/chown/symlink/delete metadata)
-    ▼                        ▼
-rclone backing mounts        MS Graph API
-(/mnt/.posixfs/sandbox01..10-backing)   PATCH/DELETE /drives/{id}/root:/{path}:
+posixfs FUSE overlay
+    │                     │
+    │ file I/O            │ chmod/chown/symlink/delete metadata
+    ▼                     ▼
+rclone backing mounts     Microsoft Graph API
     │
     ▼
-Microsoft OneDrive (one drive per sandbox, shared to service account)
+OneDrive
 ```
 
-**Single daemon, all mounts:**
-- One `posixfs.service` manages all sandbox mounts
-- One `/etc/posixfs/config.yaml` with a `mounts:` list
-- SIGHUP triggers diff-based hot-reload — only changed/new/removed mounts are affected
-- `ExecStartPost` runs `posixfs-reconnect` to re-attach LXC disk devices after restart
+Operationally, one `posixfs` process manages all configured mounts:
+
+- one shared `/etc/posixfs/config.yaml`
+- one `rclone` subprocess per mount
+- one FUSE overlay per mount
+- one Graph client per mount
+
+For the full internal design and background-worker behavior, see [docs/architecture.md](docs/architecture.md).
+
+## How it works
+
+### Data path
+
+All normal file I/O passes through to the backing `rclone` mount via `go-fuse` loopback behavior. The goal is to keep the data path simple and avoid slowing down reads and writes.
+
+### Metadata path
+
+`posixfs` intercepts metadata-related operations and stores POSIX state in the OneDrive `description` field:
+
+```text
+[webdav] uid=1000 gid=1000 mode=755 type=symlink target=/path
+```
+
+The metadata layer covers:
+
+- `chmod`
+- `chown`
+- symlink create / read
+- rename metadata migration
+- directory listing metadata
+- asynchronous delete masking
+
+### Cache model
+
+`posixfs` maintains an in-memory cache of item metadata and directory listings:
+
+- cache warm on startup using the Graph delta endpoint
+- incremental refresh every 5 minutes
+- dirty-entry protection so network refreshes do not overwrite local unsynced changes
+- startup warming of backing directories to populate `rclone` VFS cache
+
+This is the main reason warm directory scans are fast.
+
+## Mount lifecycle
+
+For each configured mount, `posixfs`:
+
+1. creates backing, overlay, and cache directories
+2. cleans stale FUSE mounts from earlier crashes
+3. locks the overlay directory with mode `0000`
+4. starts `rclone mount`
+5. waits for the backing mount to become active
+6. creates the Graph metadata client
+7. starts the FUSE overlay
+8. launches background workers for metadata flush, delete batching, and delta sync
+
+If `rclone` dies unexpectedly, the mount instance stops and the manager's retry path attempts recovery.
+
+## Configuration
+
+The runtime config lives in `/etc/posixfs/config.yaml`. See [config.yaml.example](config.yaml.example) for the annotated version.
+
+Top-level sections:
+
+- `rclone`: shared `rclone` settings, backing mount location, cache location, and extra mount flags
+- `metadata`: overlay mount root, ownership mode, default uid/gid, and log level
+- `mounts`: list of OneDrive mounts managed by the daemon
+
+Example:
+
+```yaml
+rclone:
+  config_file: /etc/rclone/rclone.conf
+  remote: onedrive
+  backing_dir: /mnt/.posixfs
+  cache_dir: /var/cache/posixfs
+  args: >
+    --vfs-cache-mode writes
+    --dir-cache-time 5m
+    --vfs-write-back 2s
+
+metadata:
+  overlay_dir: /mnt/cloud
+  ownership: mount_user
+  default_uid: 1001001
+  default_gid: 1001001
+  log_level: info
+
+mounts:
+  - name: sandbox01
+    drive_id: b!abc123...
+    path: ""
+  - name: sandbox02
+    drive_id: b!def456...
+    path: ""
+```
+
+### Ownership modes
+
+`metadata.ownership` controls how uid/gid are reported:
+
+- `mount_user`: all files appear owned by the configured default uid/gid
+- `preserve`: use stored uid/gid from OneDrive metadata when present
+
+`mount_user` is the intended mode for LXC or other containerized environments where the host uid must map to a stable in-container uid.
+
+### UID/GID resolution order
+
+Highest priority first:
+
+1. per-mount `default_uid` / `default_gid`
+2. global `metadata.default_uid` / `metadata.default_gid`
+3. the uid/gid of the `posixfs` process
+
+## OAuth and OneDrive setup
+
+`posixfs` reads the current OAuth access token from the shared `rclone.conf`. `rclone` remains responsible for token refresh.
+
+Typical setup:
+
+```bash
+rclone config
+rclone --config /etc/rclone/rclone.conf backend drives onedrive:
+```
+
+The repository includes [rclone.conf.example](rclone.conf.example) as a template only. Do not commit a populated runtime config.
 
 ## Build
 
 ```bash
-cd services/posixfs
 go build -o posixfs .
 ```
 
-## Setup
+## Install
 
-### 1. rclone OAuth
-
-```bash
-# Authenticate (interactive)
-rclone config  # name it "onedrive", type = onedrive, personal account
-
-# Discover drive IDs for each sandbox user
-rclone --config /etc/rclone/rclone.conf backend drives onedrive:
-# Lists all drives accessible to the service account (including "shared with me")
-```
-
-### 2. posixfs config
+### 1. Prepare config
 
 ```bash
 sudo mkdir -p /etc/posixfs
 sudo cp config.yaml.example /etc/posixfs/config.yaml
-# Edit: add drive_id for each sandbox
 ```
 
-### 3. Install and start
+Edit the file and fill in real `drive_id` values for each mount.
+
+### 2. Install binaries and service
 
 ```bash
 sudo install -Dm755 posixfs /usr/local/bin/posixfs
@@ -65,205 +198,134 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now posixfs
 ```
 
-### 4. Share mounts into sandboxes (LXC disk devices)
+### 3. Expose mounts to containers
+
+Example LXC disk device:
 
 ```bash
 lxc config device add core-extra1-sandbox01 MyDrive disk \
   source=/mnt/cloud/sandbox01 path=/mnt/MyDrive
-# Repeat for each sandbox
 ```
 
-After the initial setup, `posixfs-reconnect` handles re-attaching devices automatically on every posixfs restart.
+## Hot reload
 
-## Hot-reload
+The daemon supports diff-based reload on `SIGHUP`.
 
-Add a new sandbox mount:
-1. Edit `/etc/posixfs/config.yaml` — add an entry to `mounts:`
-2. `systemctl reload posixfs` (sends SIGHUP)
+Typical workflow:
 
-Running mounts are unaffected. Only the new mount is started.
+1. edit `/etc/posixfs/config.yaml`
+2. run `systemctl reload posixfs`
 
-**Changing `log_level`** (e.g. enabling debug) also requires a SIGHUP — the manager detects the change and restarts all mounts to pick up the new flag.
+Reload behavior:
 
-## Config Reference
+- new mounts are started
+- removed mounts are stopped
+- changed mounts are restarted
+- unchanged mounts keep running
 
-See `config.yaml.example` for the full annotated reference.
+Changing `metadata.log_level` also restarts all mounts so FUSE debug state is applied consistently.
+
+## Debugging and operations
+
+For the deeper operational notes, performance tables, reload semantics, and container reconnect details, see [docs/operations.md](docs/operations.md).
+
+### Enable debug logging
+
+Set:
 
 ```yaml
-rclone:
-  config_file: /etc/rclone/rclone.conf   # shared OAuth token store
-  remote: onedrive                        # remote name in rclone.conf
-  backing_dir: /mnt/.posixfs             # parent for rclone backing mounts
-  cache_dir: /var/cache/posixfs          # parent for rclone VFS caches
-  args: >                                # flags passed to every rclone mount
-    --vfs-cache-mode full
-    --vfs-cache-max-size 5G
-    ...
-
 metadata:
-  overlay_dir: /mnt/cloud              # parent for user-facing FUSE overlays
-  ownership: mount_user                  # mount_user (default) or preserve
-  default_uid: 1001                      # default UID for files with no stored metadata (0 = process UID)
-  default_gid: 1001                      # default GID for files with no stored metadata (0 = process GID)
-  log_level: info                        # "info" or "debug" (debug = per-op FUSE trace)
-
-mounts:
-  - name: sandbox01
-    drive_id: b!abc123...               # OneDrive drive ID
-    path: ""                            # sub-path in drive (empty = root)
-  - name: sandbox02
-    drive_id: b!def456...
-  - name: shared-storage
-    drive_id: b!ghi789...
-    default_uid: 1001                   # per-mount override (takes priority over global default)
-    default_gid: 1001
+  log_level: debug
 ```
 
-**UID/GID resolution order** (highest priority first):
-1. Per-mount `default_uid`/`default_gid`
-2. Global `metadata.default_uid`/`default_gid`
-3. posixfs process UID/GID (fallback when all above are 0)
+Then reload:
 
-**LXC idmap offset** — LXC unprivileged containers map UIDs: `container_uid = host_uid - Hostid`. All core-extra1 sandbox containers use `Hostid=1000000`, so `default_uid = 1000000 + desired_container_uid`. The sandbox user is uid=1001 inside every container → `default_uid: 1001001`.
-
-**`ownership: mount_user`** — when set (the default), posixfs always reports `defUID`/`defGID` for all files, ignoring any UID/GID stored in OneDrive descriptions. This is the correct mode for LXC container mounts where a fixed owner is desired. Use `preserve` only on single-machine setups where stored UIDs match the host directly.
-
-## How it works
-
-### File I/O (passthrough)
-
-All read/write/open/close operations pass directly to the rclone backing mount via go-fuse's LoopbackNode. posixfs adds zero overhead to data path operations.
-
-### Metadata (intercepted)
-
-| Operation | What posixfs does |
-|-----------|-------------------|
-| `chmod` | Updates dirty cache immediately; enqueues PROPPATCH for flush worker |
-| `chown` | Updates dirty cache immediately; enqueues PROPPATCH for flush worker |
-| `mv` | Migrates cache entry old→new path; re-queues any pending PROPPATCH under new path |
-| `stat` | Returns backing FS attrs merged with cached POSIX metadata (cache hit = no API call) |
-| `ls -l` | Served from delta cache (no rclone or Graph API call after warm) |
-| `ln -s` | Creates regular file on backing FS + PROPPATCH with `type=symlink target=...` |
-| `readlink` | Returns target from metadata cache (not file content) |
-| `rm file` | Returns success immediately; async Graph API DELETE via delete worker |
-| `rm -rf dir` | Single Graph API recursive DELETE; ~450ms regardless of tree size |
-
-Metadata is stored in the OneDrive `description` field:
-```
-[webdav] uid=1000 gid=1000 mode=755 type=symlink target=/path
+```bash
+sudo systemctl reload posixfs
+journalctl -u posixfs -f
 ```
 
-Mode is stored in octal. `mode=0` (chmod 000) is fully supported — posixfs uses a `HasMode` flag internally to distinguish "mode was explicitly set to 0" from "no mode stored yet". The FUSE mount uses `NullPermissions: true` to prevent go-fuse from silently replacing a zero mode with 0644.
-
-### Token lifecycle
-
-rclone manages the OAuth2 token refresh automatically, writing updated tokens back to `rclone.conf`. posixfs watches `rclone.conf` mtime and re-reads the `access_token` when it changes. No restarts needed on token refresh.
-
-### Delta cache warm
-
-On mount start, posixfs queries the Graph API delta endpoint to fetch all drive items in 1–3 paginated calls. This populates:
-- **Item cache** — path → metadata for every file/dir (used by `stat`, `ls -la`)
-- **Dir listing cache** — path → children list (used by `ls`, Readdir)
-
-After the warm, all metadata traversal is served from memory. A background goroutine polls for incremental changes every 5 minutes using the saved delta token.
-
-On startup, posixfs also pre-reads every known directory from the rclone backing mount (`os.ReadDir`) to warm rclone's VFS dir cache. Without this, the first traversal after restart reads each directory from OneDrive (~250ms/dir). With both caches warm, `ls -lR` on an 18-dir tree takes ~18ms vs ~12s cold.
-
-**Readdir fast path** — after WarmCache, `Readdir` is served entirely from the delta cache without touching rclone's VFS. Before the fix, each directory listing cost one rclone round-trip (~250ms). An XFCE scan of 42 directories dropped from ~26 seconds to ~150ms.
-
-**WarmCache deduplication** — the `byParent` map uses `davPath` as key (not append) so if the Graph API delta returns the same item multiple times (e.g. after repeated creates), only the last occurrence is kept. Without this, duplicate entries appear in directory listings.
-
-### Dirty cache + flush worker
-
-Since rclone uploads files in the background (write-back), a file may not exist on OneDrive when posixfs tries to send a PATCH for its metadata:
-
-1. **Dirty cache** — metadata stored in local in-memory cache marked "dirty". Network fetches cannot overwrite dirty entries. `stat` returns correct values immediately.
-2. **Flush worker** — a single background goroutine owns all PROPPATCH retries. Wakes within 200ms of a new write (via channel signal) or on a 30s fallback timer. No per-write goroutines.
-3. **Batch PATCH** — pending writes are grouped into Graph API `$batch` calls (up to 20 per batch), reducing N individual API calls to ceil(N/20) for bulk operations like `chmod -R`.
-4. **Retry on 404** — if the batch PATCH returns 404 (file not yet uploaded by rclone), the item stays in the pending queue and is retried on the next flush cycle.
-5. **Expiry** — pending entries not synced after 1 hour are abandoned. The dirty cache entry is invalidated so the next `stat` fetches fresh data from OneDrive.
-
-### Async batch delete
-
-File deletion (`Unlink`) is fully asynchronous:
-
-1. posixfs marks the path as deleted in the cache → subsequent `Lookup` returns `ENOENT` immediately
-2. The deletion is enqueued in the delete worker queue
-3. A background goroutine batches up to 20 `DELETE` requests per Graph API `$batch` call
-4. On 404 (file already gone, e.g. parent dir was deleted by `Rmdir`): treated as success
-5. After Graph API DELETE succeeds, best-effort `os.Remove` cleans up the rclone VFS cache entry
-
-This means `Unlink` always returns to the kernel instantly. The actual OneDrive deletion happens asynchronously.
-
-**Directory delete** (`Rmdir`) remains synchronous: a single Graph API `DELETE` recursively removes the entire directory tree (~450ms regardless of depth or file count).
-
-**Measured performance** for deleting a 500-entry tree (20 subdirs × 20 files + 80 root files):
-
-| Phase | Before | After |
-|-------|--------|-------|
-| XFCE scan (42 Readdirs) | ~26s | ~0.15s |
-| Delete (480 Unlinks + 42 Rmdirs) | ~4min | ~9.5s |
-| Total | ~4min 26s | ~9.5s |
-
-### Rename metadata migration
-
-`mv foo bar` migrates the item cache entry from the old path to the new path immediately. If there was a pending PROPPATCH for the old path, it is re-queued under the new path. This ensures `stat` on the new path returns correct permissions without a network round-trip, and unsaved metadata is not lost on rename.
-
-### Debug logging
-
-Set `log_level: debug` in `/etc/posixfs/config.yaml` and send SIGHUP (`systemctl reload posixfs`) to enable per-operation FUSE trace logging. Every `Lookup`, `Getattr`, `Readdir`, `Unlink`, `Rmdir`, `Rename`, etc. is logged with path and result to the systemd journal:
-
-```
-[posixfs/sandbox01] Lookup parent="foo" name="bar" → ok mode=0755
-[posixfs/sandbox01] Rmdir parent="foo" name="bar" childDP="foo/bar" → fast delete ok
-```
-
-Restore with `log_level: info` + SIGHUP.
-
-## Performance
-
-| Scenario | Cold (after restart) | Warm (caches populated) |
-|----------|---------------------|------------------------|
-| `ls -lR` 18-dir tree | ~500ms (backing warm) | ~18ms |
-| `stat` single file | ~0ms (cache hit) | ~0ms |
-| `chmod` single file | immediate (async) | immediate (async) |
-| `chmod -R` 100 files | async, 5 `$batch` calls | async, 5 `$batch` calls |
-| `rm file` | immediate (async delete) | immediate (async delete) |
-| `rm -rf` 500-entry tree | ~9.5s total | ~9.5s total |
-| delta poll | 1–3 API calls/5min | 1 API call/5min |
+This enables per-operation trace logs such as `Lookup`, `Getattr`, `Readdir`, `Unlink`, and `Rename`.
 
 ### Overlay directory locking
 
-The overlay mount point (e.g. `/mnt/cloud/sandbox01`) is set to `mode 0000 root:root` when posixfs is not running:
+When `posixfs` is not mounted, the overlay directory is set to `0000 root:root`.
 
-- **Before each mount attempt** — `chmod 0000` is applied before rclone and FUSE start. If either fails, the directory stays locked.
-- **After each unmount** — `chmod 0000` is applied after FUSE unmount and rclone stop.
+This is a safety measure: if the FUSE layer is down, containers should not silently write into the host directory and bypass OneDrive. When the FUSE mount is active, the underlying directory mode no longer matters because the kernel routes operations into the FUSE server.
 
-This prevents LXC containers from writing directly to the host filesystem when posixfs is down. The container's "root" is host UID 1000000 (not host UID 0), so `mode 0000 root:root` blocks all container access. Host root (posixfs, rclone, LXC disk device setup) is unaffected since UID 0 bypasses DAC checks on directories.
+### LXC reconnect helper
 
-When FUSE is active the kernel routes all VFS operations to the posixfs daemon — the underlying directory mode is not consulted.
+After a daemon restart, existing LXC disk-device bindings may still reference the old FUSE mount. `posixfs-reconnect` runs from `ExecStartPost` and re-attaches matching devices once all mounts are available.
 
-### LXC disk device reconnect
+Manual example:
 
-When posixfs restarts, running LXC containers lose their FUSE mount reference — the kernel's bind-mount inside each container points to the old FUSE instance, which is now gone. `posixfs-reconnect` runs automatically via `ExecStartPost` after every restart:
-
-1. Waits until all configured posixfs mounts are active (`fuse.posixfs` in mount table)
-2. Scans all running LXC containers for disk devices with `source` under `overlay_dir`
-3. Removes and re-adds each matching device so the container gets the live FUSE mount
-
-This is transparent to container users — the reconnect takes ~1–2 seconds per device and requires no container restart.
-
-To reconnect manually:
 ```bash
 lxc config device remove core-extra1-sandbox10 MyDrive
 lxc config device add core-extra1-sandbox10 MyDrive disk \
   source=/mnt/cloud/sandbox10 path=/mnt/MyDrive
 ```
 
+## Performance characteristics
+
+The project is optimized for metadata-heavy workloads after warmup.
+
+| Scenario | Cold | Warm |
+|----------|------|------|
+| `ls -lR` on 18-dir tree | ~500ms | ~18ms |
+| `stat` single file | ~0ms | ~0ms |
+| `chmod` single file | immediate, async flush | immediate, async flush |
+| `chmod -R` 100 files | async, 5 `$batch` calls | async, 5 `$batch` calls |
+| `rm file` | immediate, async delete | immediate, async delete |
+| `rm -rf` 500-entry tree | ~9.5s total | ~9.5s total |
+
+Important performance ideas:
+
+- metadata writes are batched
+- file deletes are batched
+- directory listings come from the delta cache after warmup
+- startup warms both Graph metadata state and `rclone`'s backing directory cache
+
 ## Limitations
 
-- **No permission enforcement** — posixfs reports correct modes but does not enforce them (FUSE default). Add `default_permissions` mount option if needed.
-- **No hard links** — OneDrive does not support hard links.
-- **Symlinks are files** — on the backing FS, symlinks are stored as regular files with human-readable content. Only posixfs interprets them as symlinks.
-- **Metadata durability** — if posixfs crashes before the flush worker syncs dirty entries, unsaved metadata is lost. Items are retried for up to 1 hour before being abandoned.
-- **Delete durability** — if posixfs crashes before the delete worker processes queued `Unlink` operations, the files survive on OneDrive (they appear deleted to posixfs users but exist on the backing drive). On restart, the files reappear since the deleted set is in-memory only.
+- Permission bits are reported, but not enforced unless additional FUSE mount options are introduced
+- Hard links are not supported
+- Symlinks are represented as regular files on the backing store and interpreted by `posixfs`
+- Unsynced metadata can be lost if the daemon crashes before the flush worker persists it
+- Queued async deletes are in-memory; a crash before flush means the item can reappear after restart
+- The current reload logic explicitly restarts mounts for changed mount entries and `log_level`, but not every possible global config field
+
+## Repository layout
+
+- `main.go`: process entrypoint and signal handling
+- `manager.go`: multi-mount orchestration and diff-based reload
+- `mount.go`: lifecycle for one mount instance
+- `overlay.go`: FUSE overlay behavior
+- `graph.go`: Microsoft Graph API client and delta-cache logic
+- `rclone.go`: `rclone` process management and RC calls
+- `config.go`: YAML schema, defaults, and validation
+- `metadata.go`: metadata encoding/decoding format
+- `posixfs.service`: systemd unit
+- `posixfs-reconnect.sh`: LXC reconnect helper
+- `tools/`: operational helper scripts
+
+## Development
+
+Build and verify from the repo root:
+
+```bash
+go test ./...
+go build -o posixfs .
+gofmt -w *.go
+```
+
+There are currently no committed `*_test.go` files, so `go test ./...` is mainly a compile and package check.
+
+## Security notes
+
+- Do not commit real OAuth tokens or a populated `rclone.conf`
+- Treat `config.yaml.example` and `rclone.conf.example` as templates only
+- Be careful with `AllowOther` FUSE exposure and container bind-mounting strategy
+
+## Status
+
+This repository is operational code rather than a polished general-purpose storage product. It is most useful if you already run OneDrive through `rclone` and need a pragmatic POSIX metadata layer for Linux workloads.
