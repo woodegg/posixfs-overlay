@@ -37,9 +37,9 @@ type OverlayData struct {
 	pending   map[string]pendingEntry // davPath → PROPPATCH entry
 	flushCh   chan struct{}           // non-blocking signal to wake flush goroutine
 
-	deleteMu      sync.Mutex
-	deleteQueue   map[string]string // davPath → backingPath (files queued for async delete)
-	deleteCh      chan struct{}      // non-blocking signal to wake delete worker
+	deleteMu    sync.Mutex
+	deleteQueue map[string]string // davPath → backingPath (files queued for async delete)
+	deleteCh    chan struct{}     // non-blocking signal to wake delete worker
 
 	// deleted tracks paths removed via fast Graph API delete.
 	// rclone's VFS cache may still show these paths for up to --dir-cache-time;
@@ -80,7 +80,7 @@ const pendingTTL = time.Hour
 // Called once per mount from mount.go.
 func (o *OverlayData) StartFlushWorker(ctx context.Context) {
 	const (
-		batchSize        = 20            // Graph API $batch limit
+		batchSize        = 20 // Graph API $batch limit
 		maxFlushInterval = 30 * time.Second
 		initialDelay     = 200 * time.Millisecond // min wait after first write before firing
 	)
@@ -358,7 +358,6 @@ func (o *OverlayData) warmBackingDirs(ctx context.Context) {
 	log.Printf("[posixfs] backing warm complete: %d dirs pre-read", len(dirs))
 }
 
-
 // OverlayNode extends LoopbackNode with WebDAV metadata support.
 // All file I/O passes through to the backing FS (rclone mount).
 // Only metadata operations (chmod, chown, symlinks) are intercepted.
@@ -484,12 +483,16 @@ func (n *OverlayNode) stableAttr(st *syscall.Stat_t) fs.StableAttr {
 // getMeta retrieves POSIX metadata from cache or network.
 func (n *OverlayNode) getMeta(davPath string) Meta {
 	item, ok := n.overlay.client.cacheGet(davPath)
-	if ok {
+	if ok && item.MetaKnown {
 		return item.Meta
 	}
-	// Cache miss: fetch from network (also warms the cache).
-	items, err := n.overlay.client.Propfind(davPath, 0, n.defMeta())
+	// Cache miss or incomplete delta-warmed metadata: fetch directly from the
+	// item endpoint, which reliably returns description for mode/symlink state.
+	items, err := n.overlay.client.propfindSingle(davPath, n.defMeta())
 	if err != nil || len(items) == 0 {
+		if ok {
+			return item.Meta
+		}
 		return n.defMeta()
 	}
 	return items[0].Meta

@@ -38,9 +38,9 @@ func NewMountInstance(cfg *GlobalConfig, entry MountEntry) *MountInstance {
 
 // Start launches rclone, waits for the backing mount, then starts the FUSE overlay.
 func (m *MountInstance) Start() error {
-	backingPath := m.entry.BackingPath(m.cfg)
-	overlayPath := m.entry.OverlayPath(m.cfg)
-	cacheDir := m.entry.MountCacheDir(m.cfg)
+	backingPath := m.entry.BackingPath
+	overlayPath := m.entry.OverlayPath
+	cacheDir := m.entry.CacheDir
 
 	// Ensure mount directories exist
 	if err := os.MkdirAll(backingPath, 0755); err != nil {
@@ -73,13 +73,13 @@ func (m *MountInstance) Start() error {
 
 	// Start rclone mount
 	m.rclone = NewRcloneManager(
-		m.cfg.Rclone.ConfigFile,
-		m.cfg.Rclone.Remote,
+		m.entry.ConfigFile,
+		m.entry.Remote,
 		m.entry.DriveID,
 		m.entry.Path,
 		backingPath,
 		cacheDir,
-		parseExtraArgs(m.cfg.Rclone.Args),
+		parseExtraArgs(m.entry.Args),
 	)
 	if err := m.rclone.Start(); err != nil {
 		return fmt.Errorf("[%s] rclone start: %w", m.name, err)
@@ -94,21 +94,15 @@ func (m *MountInstance) Start() error {
 	// Build Graph API client
 	m.client = NewClient(
 		m.entry.DriveID,
-		m.cfg.Rclone.ConfigFile,
-		m.cfg.Rclone.Remote,
+		m.entry.ConfigFile,
+		m.entry.Remote,
 		0, // dirCacheTime=0 means write-invalidation only (no TTL)
 	)
 
-	// Set up FUSE overlay — resolve default UID/GID:
-	// per-mount > global metadata config > posixfs process UID/GID
-	uid := m.cfg.Metadata.DefaultUID
-	gid := m.cfg.Metadata.DefaultGID
-	if m.entry.DefaultUID != 0 {
-		uid = m.entry.DefaultUID
-	}
-	if m.entry.DefaultGID != 0 {
-		gid = m.entry.DefaultGID
-	}
+	// Set up FUSE overlay — mount-local default UID/GID fall back to the
+	// posixfs process uid/gid only when they remain zero after normalization.
+	uid := m.entry.DefaultUID
+	gid := m.entry.DefaultGID
 	if uid == 0 {
 		uid = uint32(os.Getuid())
 	}
@@ -127,8 +121,8 @@ func (m *MountInstance) Start() error {
 		backingPath: backingPath,
 		defUID:      uid,
 		defGID:      gid,
-		ownership:   m.cfg.Metadata.Ownership,
-		debug:       m.cfg.Metadata.LogLevel == "debug",
+		ownership:   m.entry.Ownership,
+		debug:       m.entry.LogLevel == "debug",
 		pending:     make(map[string]pendingEntry),
 		flushCh:     make(chan struct{}, 1),
 		deleteQueue: make(map[string]string),
@@ -158,7 +152,7 @@ func (m *MountInstance) Start() error {
 			AllowOther: true,
 			FsName:     "posixfs-" + m.name,
 			Name:       "posixfs",
-			Debug:      m.cfg.Metadata.LogLevel == "debug",
+			Debug:      m.entry.LogLevel == "debug",
 		},
 	}
 
@@ -193,7 +187,7 @@ func (m *MountInstance) Stop() {
 		m.cancel()
 	}
 
-	overlayPath := m.entry.OverlayPath(m.cfg)
+	overlayPath := m.entry.OverlayPath
 	if m.server != nil {
 		log.Printf("[%s] unmounting overlay...", m.name)
 		unmountDone := make(chan error, 1)

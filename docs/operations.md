@@ -10,19 +10,32 @@ When `/etc/posixfs/config.yaml` changes:
 
 - new mounts are started
 - removed mounts are stopped
-- mounts with changed `drive_id`, `path`, `default_uid`, or `default_gid` are restarted
+- mounts with changed effective source, local paths, args, or metadata are restarted
 - unchanged mounts keep running
-
-Changing `metadata.log_level` also restarts all mounts so FUSE debug settings take effect consistently.
 
 ## Config notes
 
 See [../config.yaml.example](../config.yaml.example) for the full annotated example.
 
+The config is mount-first:
+
+- `defaults.source` defines shared `config_file`, `remote`, and `args`
+- `defaults.paths` defines roots used to derive local paths from `mount.name`
+- `defaults.metadata` defines shared ownership, uid/gid, and log settings
+- each mount can override any of those values locally
+
+Derived local paths:
+
+1. `overlay_path = overlay_root + "/" + mount.name`
+2. `backing_path = backing_root + "/" + mount.name + backing_suffix`
+3. `cache_dir = cache_root + "/" + mount.name`
+
+If a mount sets `paths.overlay_path`, `paths.backing_path`, or `paths.cache_dir`, that explicit path wins over derivation.
+
 UID/GID resolution order:
 
 1. per-mount `default_uid` / `default_gid`
-2. global `metadata.default_uid` / `metadata.default_gid`
+2. `defaults.metadata.default_uid` / `defaults.metadata.default_gid`
 3. process uid/gid
 
 For unprivileged LXC containers, the common pattern is:
@@ -45,8 +58,9 @@ With `ownership: mount_user`, `posixfs` always reports those configured ids on r
 Set:
 
 ```yaml
-metadata:
-  log_level: debug
+defaults:
+  metadata:
+    log_level: debug
 ```
 
 Then reload:
@@ -110,7 +124,7 @@ After a `posixfs` restart, an LXC disk device may still point at the dead FUSE m
 It:
 
 1. waits until all configured `posixfs` mounts are active
-2. scans running LXC containers for disk devices whose `source` lives under `overlay_dir`
+2. scans running LXC containers for disk devices whose `source` matches any configured overlay path
 3. removes and re-adds each matching device
 
 Manual reconnect example:
@@ -128,4 +142,4 @@ lxc config device add core-extra1-sandbox10 MyDrive disk \
 - Symlinks are stored as regular files on the backing filesystem
 - Metadata can be lost if the daemon crashes before dirty entries flush
 - Queued async deletes are in-memory and can be lost on crash
-- Not every global config field currently triggers an automatic per-mount restart on reload
+- Mount-level `source.args` replaces `defaults.source.args`; there is no append/merge behavior today

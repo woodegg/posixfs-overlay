@@ -1,0 +1,26 @@
+version: 2
+
+defaults:
+  source:
+    config_file: /home/ubuntu/.config/rclone/rclone.conf
+    remote: family.sys.connect
+    args: >
+      --vfs-cache-mode writes
+      --dir-cache-time 1m
+      --vfs-write-back 2s
+
+  paths:
+    overlay_root: /tmp/posixfs-test/overlay
+    backing_root: /tmp/posixfs-test/backing
+    cache_root: /tmp/posixfs-test/cache
+    backing_suffix: -backing
+
+  metadata:
+    ownership: mount_user
+    log_level: info
+
+mounts:
+  - name: family-sys-connect-test
+    source:
+      drive_id: fb070ce5fb806705
+      path: ""

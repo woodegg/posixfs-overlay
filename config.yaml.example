@@ -1,86 +1,106 @@
 # posixfs config — /etc/posixfs/config.yaml
 #
-# Single daemon managing all OneDrive mounts. Each sandbox gets one mount.
-# Hot-reload via SIGHUP: only changed/new/removed mounts are affected.
+# Mount-first schema:
+#   - defaults define shared roots and behavior
+#   - each mount defines its own credential source and remote target
+#   - local paths are derived from root + mount name unless explicitly overridden
 
-rclone:
-  # Path to rclone.conf containing the [onedrive] remote with OAuth tokens.
-  # posixfs reads access_token from this file and watches its mtime for token refreshes.
-  config_file: /etc/rclone/rclone.conf
+version: 2
 
-  # Remote name in rclone.conf. Must match the section header: [onedrive]
-  # Default: onedrive
-  # remote: onedrive
+defaults:
+  source:
+    # Shared rclone.conf containing one or more remotes with OAuth tokens.
+    config_file: /etc/rclone/rclone.conf
 
-  # Parent directory for rclone internal backing mounts (hidden from users).
-  # Each mount creates: backing_dir/<name>-backing
-  # Default: /mnt/.posixfs
-  # backing_dir: /mnt/.posixfs
+    # Remote name in rclone.conf. Can be overridden per mount.
+    remote: onedrive
 
-  # Parent directory for rclone VFS caches.
-  # Each mount creates: cache_dir/<name>
-  # Default: /var/cache/posixfs
-  # cache_dir: /var/cache/posixfs
+    # Extra rclone mount flags passed verbatim. Mount-level args replace this string.
+    args: >
+      --vfs-cache-mode writes
+      --vfs-cache-max-size 2G
+      --vfs-cache-min-free-space 10G
+      --vfs-cache-max-age 24h
+      --dir-cache-time 5m
+      --vfs-write-back 2s
+      --transfers 16
+      --retries 5
+      --retries-sleep 1s
+      --ignore-checksum
+      --no-update-modtime
+      --timeout 30s
 
-  # Extra rclone mount flags passed verbatim to every mount.
-  args: >
-    --vfs-cache-mode writes
-    --vfs-cache-max-size 2G
-    --vfs-cache-min-free-space 10G
-    --vfs-cache-max-age 24h
-    --dir-cache-time 5m
-    --vfs-write-back 2s
-    --transfers 16
-    --retries 5
-    --retries-sleep 1s
-    --ignore-checksum
-    --no-update-modtime
-    --timeout 30s
+  paths:
+    # Derived local paths:
+    #   overlay_path = overlay_root + "/" + mount.name
+    #   backing_path = backing_root + "/" + mount.name + backing_suffix
+    #   cache_dir    = cache_root + "/" + mount.name
+    overlay_root: /mnt/cloud
+    backing_root: /mnt/.posixfs
+    cache_root: /var/cache/posixfs
+    backing_suffix: -backing
 
-metadata:
-  # Parent directory for user-facing FUSE overlay mount points.
-  # Each mount creates: overlay_dir/<name>  (LXC disk device shares this into sandbox)
-  # Default: /mnt/posixfs
-  # overlay_dir: /mnt/posixfs
+  metadata:
+    # Ownership mode for stat results:
+    #   mount_user — all files owned by the configured default uid/gid
+    #   preserve   — use stored UID/GID as-is when present
+    ownership: mount_user
 
-  # Ownership mode for stat results:
-  #   mount_user — all files owned by the posixfs process user (recommended, portable)
-  #   preserve   — use stored UID/GID as-is (single-machine setups only)
-  ownership: mount_user
+    # Default UID/GID reported for files when metadata is missing, or for all
+    # files when ownership: mount_user.
+    #
+    # LXC idmap example:
+    #   Hostid = 1000000
+    #   desired container uid = 1001
+    #   host uid = 1001001
+    default_uid: 1001001
+    default_gid: 1001001
 
-  # Default UID/GID reported for all files (when ownership: mount_user, the default).
-  # 0 means use the posixfs process UID/GID.
-  #
-  # LXC idmap: all core-extra1 sandbox containers use Hostid=1000000, meaning
-  # container_uid = host_uid - 1000000. The sandbox user is uid=1001 inside every container,
-  # so set default_uid: 1001001 (= 1000000 + 1001) for files to appear as uid=1001.
-  #
-  # Can be overridden per-mount (see below).
-  # default_uid: 1001001
-  # default_gid: 1001001
+    # Log verbosity: debug, info, error
+    log_level: info
 
-  # Log verbosity: "debug", "info", or "error"
-  log_level: info
-
-# List of OneDrive mounts — one per sandbox.
-# Add a mount, then: systemctl reload posixfs (SIGHUP diff-reload, no interruption to other mounts)
 mounts:
   - name: sandbox01
-    # OneDrive drive ID (use: rclone backend drives onedrive: --config /etc/rclone/rclone.conf)
-    drive_id: b!REPLACE_WITH_SANDBOX01_DRIVE_ID
-    # Sub-path within the drive (empty = root of drive)
-    path: ""
-    # Per-mount UID/GID override — overrides metadata.default_uid/default_gid for this mount only.
-    # 0 means fall back to the global default.
-    # Use 1001001 to appear as uid=1001 inside sandbox containers (Hostid=1000000).
-    # default_uid: 1001001
-    # default_gid: 1001001
+    source:
+      # Required per mount.
+      drive_id: b!REPLACE_WITH_SANDBOX01_DRIVE_ID
+
+      # Optional sub-path within the drive (empty = drive root).
+      path: ""
 
   - name: sandbox02
-    drive_id: b!REPLACE_WITH_SANDBOX02_DRIVE_ID
-    path: ""
+    source:
+      drive_id: b!REPLACE_WITH_SANDBOX02_DRIVE_ID
 
-  # Add more sandboxes as needed...
+      # This mount uses a different credential source and remote.
+      config_file: /etc/rclone/other-user.conf
+      remote: shared
+      path: Projects/team-a
+
+    # Mount-level args replace defaults.source.args for this mount.
+    # source:
+    #   args: >
+    #     --vfs-cache-mode writes
+    #     --dir-cache-time 1m
+
+  - name: shared-storage
+    source:
+      drive_id: b!REPLACE_WITH_SHARED_STORAGE_DRIVE_ID
+      path: ""
+
+    # Explicit path overrides are optional. Use them only when the derived
+    # root + mount-name layout is not suitable.
+    paths:
+      overlay_path: /mnt/custom/shared-storage
+      backing_path: /srv/posixfs/shared-storage-backing
+      cache_dir: /srv/cache/posixfs/shared-storage
+
+    metadata:
+      default_uid: 1002000
+      default_gid: 1002000
+
+  # Add more mounts as needed...
   # - name: sandbox03
-  #   drive_id: b!REPLACE_WITH_SANDBOX03_DRIVE_ID
-  #   path: ""
+  #   source:
+  #     drive_id: b!REPLACE_WITH_SANDBOX03_DRIVE_ID
+  #     path: ""

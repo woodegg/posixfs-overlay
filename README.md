@@ -50,6 +50,7 @@ Operationally, one `posixfs` process manages all configured mounts:
 - one `rclone` subprocess per mount
 - one FUSE overlay per mount
 - one Graph client per mount
+- one credential source per mount, resolved from that mount's `source.config_file` and `source.remote`
 
 For the full internal design and background-worker behavior, see [docs/architecture.md](docs/architecture.md).
 
@@ -108,38 +109,54 @@ The runtime config lives in `/etc/posixfs/config.yaml`. See [config.yaml.example
 
 Top-level sections:
 
-- `rclone`: shared `rclone` settings, backing mount location, cache location, and extra mount flags
-- `metadata`: overlay mount root, ownership mode, default uid/gid, and log level
+- `version`: schema version, currently `2`
+- `defaults`: shared source, path-root, and metadata settings used to reduce repetition
 - `mounts`: list of OneDrive mounts managed by the daemon
 
 Example:
 
 ```yaml
-rclone:
-  config_file: /etc/rclone/rclone.conf
-  remote: onedrive
-  backing_dir: /mnt/.posixfs
-  cache_dir: /var/cache/posixfs
-  args: >
-    --vfs-cache-mode writes
-    --dir-cache-time 5m
-    --vfs-write-back 2s
+version: 2
 
-metadata:
-  overlay_dir: /mnt/cloud
-  ownership: mount_user
-  default_uid: 1001001
-  default_gid: 1001001
-  log_level: info
+defaults:
+  source:
+    config_file: /etc/rclone/rclone.conf
+    remote: onedrive
+    args: >
+      --vfs-cache-mode writes
+      --dir-cache-time 5m
+      --vfs-write-back 2s
+  paths:
+    overlay_root: /mnt/cloud
+    backing_root: /mnt/.posixfs
+    cache_root: /var/cache/posixfs
+    backing_suffix: -backing
+  metadata:
+    ownership: mount_user
+    default_uid: 1001001
+    default_gid: 1001001
+    log_level: info
 
 mounts:
   - name: sandbox01
-    drive_id: b!abc123...
-    path: ""
+    source:
+      drive_id: b!abc123...
+      path: ""
   - name: sandbox02
-    drive_id: b!def456...
-    path: ""
+    source:
+      config_file: /etc/rclone/other-user.conf
+      remote: shared
+      drive_id: b!def456...
+      path: Projects/team-a
 ```
+
+By default, local paths are derived from the defaults roots:
+
+- `overlay_path = overlay_root + "/" + mount.name`
+- `backing_path = backing_root + "/" + mount.name + backing_suffix`
+- `cache_dir = cache_root + "/" + mount.name`
+
+Each mount can override any of those with explicit `paths.overlay_path`, `paths.backing_path`, or `paths.cache_dir`.
 
 ### Ownership modes
 
@@ -155,12 +172,12 @@ mounts:
 Highest priority first:
 
 1. per-mount `default_uid` / `default_gid`
-2. global `metadata.default_uid` / `metadata.default_gid`
+2. `defaults.metadata.default_uid` / `defaults.metadata.default_gid`
 3. the uid/gid of the `posixfs` process
 
 ## OAuth and OneDrive setup
 
-`posixfs` reads the current OAuth access token from the shared `rclone.conf`. `rclone` remains responsible for token refresh.
+Each mount reads its current OAuth access token from its resolved `source.config_file` and `source.remote`. `rclone` remains responsible for token refresh.
 
 Typical setup:
 
@@ -169,7 +186,7 @@ rclone config
 rclone --config /etc/rclone/rclone.conf backend drives onedrive:
 ```
 
-The repository includes [rclone.conf.example](rclone.conf.example) as a template only. Do not commit a populated runtime config.
+The repository includes [rclone.conf.example](rclone.conf.example) as a template only. Different mounts may point at different `rclone.conf` files and remotes. Do not commit populated runtime configs.
 
 ## Build
 
@@ -186,7 +203,7 @@ sudo mkdir -p /etc/posixfs
 sudo cp config.yaml.example /etc/posixfs/config.yaml
 ```
 
-Edit the file and fill in real `drive_id` values for each mount.
+Edit the file and fill in real `source.drive_id` values for each mount. Add per-mount `source.config_file` / `source.remote` overrides only where a mount should not inherit the defaults.
 
 ### 2. Install binaries and service
 
@@ -223,7 +240,7 @@ Reload behavior:
 - changed mounts are restarted
 - unchanged mounts keep running
 
-Changing `metadata.log_level` also restarts all mounts so FUSE debug state is applied consistently.
+Any change to a mount's effective source, local paths, args, or metadata settings restarts that mount on reload.
 
 ## Debugging and operations
 
@@ -234,8 +251,9 @@ For the deeper operational notes, performance tables, reload semantics, and cont
 Set:
 
 ```yaml
-metadata:
-  log_level: debug
+defaults:
+  metadata:
+    log_level: debug
 ```
 
 Then reload:
@@ -292,7 +310,7 @@ Important performance ideas:
 - Symlinks are represented as regular files on the backing store and interpreted by `posixfs`
 - Unsynced metadata can be lost if the daemon crashes before the flush worker persists it
 - Queued async deletes are in-memory; a crash before flush means the item can reappear after restart
-- The current reload logic explicitly restarts mounts for changed mount entries and `log_level`, but not every possible global config field
+- Mount-level `source.args` replaces `defaults.source.args`; there is no append/merge behavior today
 
 ## Repository layout
 

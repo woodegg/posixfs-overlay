@@ -289,6 +289,11 @@ type DavItem struct {
 	CTime time.Time
 	ETag  string
 	Meta  Meta
+	// MetaKnown reports whether POSIX metadata was fetched from an endpoint that
+	// actually returns the description field reliably. Delta responses on
+	// OneDrive often omit description even when it exists, so callers must fall
+	// back to a direct item fetch before trusting Meta for attrs/symlink type.
+	MetaKnown bool
 }
 
 // graphItemToDavItem converts a Graph API item to a DavItem.
@@ -399,6 +404,7 @@ func (c *Client) propfindSingle(davPath string, defaultMeta Meta) ([]DavItem, er
 		return nil, fmt.Errorf("parse Graph item response: %w", err)
 	}
 	item := graphItemToDavItem(gi, davPath, defaultMeta)
+	item.MetaKnown = true
 	c.cacheSetFromNetwork(davPath, item)
 	return []DavItem{item}, nil
 }
@@ -442,6 +448,7 @@ func (c *Client) propfindChildren(davPath string, defaultMeta Meta) ([]DavItem, 
 			}
 			childPath += gi.Name
 			item := graphItemToDavItem(gi, childPath, defaultMeta)
+			item.MetaKnown = true
 			allItems = append(allItems, item)
 			c.cacheSetFromNetwork(childPath, item)
 		}
@@ -742,8 +749,8 @@ func (c *Client) CreateFolder(davPath string) error {
 	}
 
 	body, _ := json.Marshal(map[string]interface{}{
-		"name":   name,
-		"folder": map[string]interface{}{},
+		"name":                              name,
+		"folder":                            map[string]interface{}{},
 		"@microsoft.graph.conflictBehavior": "fail",
 	})
 	req, err := http.NewRequest("POST", parentURL, strings.NewReader(string(body)))
@@ -1024,6 +1031,7 @@ func (c *Client) WarmCache(ctx context.Context, defMeta Meta) error {
 				continue
 			}
 			item := graphItemToDavItem(gi.graphItem, davPath, defMeta)
+			item.MetaKnown = false
 			c.cacheSetFromNetwork(davPath, item)
 
 			parentDP, ok := c.parentDavPathFromRef(gi.ParentRef)
@@ -1130,6 +1138,7 @@ func (c *Client) PollDelta(ctx context.Context, defMeta Meta) error {
 				c.cacheInvalidate(davPath)
 			} else {
 				item := graphItemToDavItem(gi.graphItem, davPath, defMeta)
+				item.MetaKnown = false
 				c.cacheSetFromNetwork(davPath, item)
 			}
 			affectedParents[parentDP] = struct{}{}

@@ -47,7 +47,7 @@ func (m *MountManager) StartAll() {
 //
 //   - New mounts: started
 //   - Removed mounts: stopped
-//   - Changed mounts (drive_id or path): stopped then restarted
+//   - Changed mounts (any effective per-mount config): stopped then restarted
 //   - Unchanged mounts: left running with zero interruption
 func (m *MountManager) Reload(newCfg *GlobalConfig) {
 	m.mu.Lock()
@@ -55,12 +55,6 @@ func (m *MountManager) Reload(newCfg *GlobalConfig) {
 
 	newMounts := newCfg.MountsByName()
 	oldMounts := m.cfg.MountsByName()
-
-	// If global log_level changed, all mounts must restart to pick up new debug flag.
-	logLevelChanged := newCfg.Metadata.LogLevel != m.cfg.Metadata.LogLevel
-	if logLevelChanged {
-		log.Printf("[manager] log_level changed to %q — restarting all mounts", newCfg.Metadata.LogLevel)
-	}
 
 	// Stop removed or changed mounts. Collect them first, then stop in parallel
 	// and wait for all stops to complete before starting new instances.
@@ -77,9 +71,7 @@ func (m *MountManager) Reload(newCfg *GlobalConfig) {
 			continue
 		}
 		oldEntry := oldMounts[name]
-		if logLevelChanged ||
-			newEntry.DriveID != oldEntry.DriveID || newEntry.Path != oldEntry.Path ||
-			newEntry.DefaultUID != oldEntry.DefaultUID || newEntry.DefaultGID != oldEntry.DefaultGID {
+		if newEntry != oldEntry {
 			log.Printf("[manager] restarting changed mount %s (config changed)", name)
 			toStop = append(toStop, inst)
 			delete(m.running, name)
