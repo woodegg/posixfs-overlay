@@ -210,7 +210,7 @@ func (c *Client) cacheRename(oldPath, newPath string) {
 		item := e.item
 		item.Path = newPath
 		item.Name = newPath[strings.LastIndex(newPath, "/")+1:]
-		c.items[newPath] = itemCacheEntry{item: item, expires: e.expires, dirty: true}
+		c.items[newPath] = itemCacheEntry{item: item, expires: e.expires, dirty: e.dirty}
 		delete(c.items, oldPath)
 	}
 	c.cacheMu.Unlock()

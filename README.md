@@ -53,6 +53,7 @@ Operationally, one `posixfs` process manages all configured mounts:
 - one credential source per mount, resolved from that mount's `source.config_file` and `source.remote`
 
 For the full internal design and background-worker behavior, see [docs/architecture.md](docs/architecture.md).
+For notes on the real metadata bugs found during live testing and how they were fixed, see [docs/bug-investigation.md](docs/bug-investigation.md).
 
 ## How it works
 
