@@ -7,9 +7,9 @@ This repository is a single-binary Go daemon for a POSIX metadata overlay on top
 Use standard Go tooling from the repository root:
 
 - `go build -o posixfs .` builds the daemon binary.
-- `go test ./...` runs all Go tests; currently this is primarily a compile check because there are no `*_test.go` files yet.
+- `go test ./...` runs the unit and regression test suite.
+- `tools/bench.sh` runs the synthetic benchmark baseline for future performance comparisons.
 - `gofmt -w *.go` formats all top-level Go sources before review.
-- `python3 tools/discover-mounts.py --help` inspects the OneDrive discovery helper.
 
 For local operational checks, validate example-driven config changes against `README.md`, `config.yaml.example`, and `posixfs.service`.
 
