@@ -54,6 +54,7 @@ Operationally, one `posixfs` process manages all configured mounts:
 
 For the full internal design and background-worker behavior, see [docs/architecture.md](docs/architecture.md).
 For notes on the real metadata bugs found during live testing and how they were fixed, see [docs/bug-investigation.md](docs/bug-investigation.md).
+For the synthetic benchmark suite and repeatable performance-test workflow, see [docs/performance-testing.md](docs/performance-testing.md).
 
 ## How it works
 
