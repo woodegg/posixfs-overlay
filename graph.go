@@ -139,6 +139,7 @@ func (c *Client) cacheSet(davPath string, item DavItem) {
 
 // cacheSetDirty stores a locally-modified entry that network fetches must not overwrite.
 func (c *Client) cacheSetDirty(davPath string, item DavItem) {
+	item.MetaKnown = true
 	c.cacheMu.Lock()
 	c.items[davPath] = itemCacheEntry{item: item, expires: c.cacheExpiry(), dirty: true}
 	c.cacheMu.Unlock()
